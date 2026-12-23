@@ -30,12 +30,42 @@ def _game_facts(game_id: int):
     return sport, game, plays, leaders
 
 
+
+def _score_scenarios(game: dict) -> str | None:
+    """Illustrative score arithmetic, not a prediction of changed play."""
+    home_score, away_score = game.get("home_score"), game.get("away_score")
+    if game.get("status") != "final" or any(
+        type(score) is not int or score < 0 for score in (home_score, away_score)
+    ):
+        return None
+    home = (game.get("home_team") or {}).get("name") or "Home team"
+    away = (game.get("away_team") or {}).get("name") or "Away team"
+    observed = f"Observed final: **{away} {away_score} – {home} {home_score}**."
+    if home_score == away_score:
+        scenario = "One additional point for either team would put it ahead on the scoreboard."
+    else:
+        loser, low, high = (
+            (home, home_score, away_score) if home_score < away_score
+            else (away, away_score, home_score)
+        )
+        margin = high - low
+        scenario = (
+            f"If {loser} had scored {margin} more points with the other score fixed, "
+            f"the score would be tied at {high}–{high}. {margin + 1} more would put {loser} ahead by one."
+        )
+    return (f"{observed}\n\n- {scenario}\n\n"
+            "This is score arithmetic, not a prediction: a changed play could also change later possessions.")
+
+
 @router.get("/games/{game_id}/whatif")
 def whatif(game_id: int):
     facts = _game_facts(game_id)
     if not facts:
         return {"scenarios": [], "generated_by": "empty"}
     sport, game, plays, leaders = facts
+    fallback = _score_scenarios(game)
+    if fallback is None:
+        return {"scenarios": "Score scenarios are available after a scored final.", "generated_by": "data"}
     away, home = game["away_team"], game["home_team"]
     lead_changes = _lead_changes(plays)
     leader_lines = "\n".join(f"{r['team']} · {r['player']}: {r['stat_line']} ({r['category']})" for r in leaders[:6])
@@ -57,10 +87,4 @@ def whatif(game_id: int):
     if content:
         return {"scenarios": content, "generated_by": "llm"}
 
-    top = leaders[0] if leaders else None
-    bullets = []
-    if top:
-        bullets.append(f"- Without **{top['player']}**'s {top['stat_line']} {top['category'].lower()}, the result likely swings the other way.")
-    bullets.append(f"- This game had **{lead_changes} lead change{'s' if lead_changes != 1 else ''}**. Flip the decisive one and the final flips too.")
-    bullets.append("- Take away the biggest scoring run and it becomes a one-possession finish.")
-    return {"scenarios": "\n".join(bullets), "generated_by": "data"}
+    return {"scenarios": fallback, "generated_by": "data"}

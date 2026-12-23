@@ -64,7 +64,7 @@ export default function PlayAnimation({
   annotations?: Annotation[]; compact?: boolean; loop?: boolean;
 }) {
   const [t, setT] = useState(0);
-  const [playing, setPlaying] = useState(true);
+  const [playing, setPlaying] = useState(() => !window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const raf = useRef(0);
   const startRef = useRef(0);
 

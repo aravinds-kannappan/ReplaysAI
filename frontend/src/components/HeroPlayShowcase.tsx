@@ -39,6 +39,7 @@ const SHOWS: Show[] = [
 export default function HeroPlayShowcase() {
   const [i, setI] = useState(0);
   useEffect(() => {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
     const id = window.setInterval(() => setI((p) => (p + 1) % SHOWS.length), 9000);
     return () => window.clearInterval(id);
   }, []);
@@ -57,7 +58,7 @@ export default function HeroPlayShowcase() {
         loop
       />
       <div className="lp-showcase-foot">
-        <span className="lp-showcase-live">● LIVE</span>
+        <span className="lp-showcase-live">ILLUSTRATION</span>
         <span>{s.label}</span>
         <span className="lp-showcase-dots">{SHOWS.map((_, k) => <i key={k} className={k === i ? "on" : ""} />)}</span>
       </div>

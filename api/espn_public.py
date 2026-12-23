@@ -1,12 +1,15 @@
 """Small ESPN public API helpers for real ESPN team/player/game data."""
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import date as date_cls, datetime, timedelta
 from typing import Optional
 from urllib.parse import urlencode
+from zoneinfo import ZoneInfo
 
 import httpx
 
@@ -45,19 +48,36 @@ _cache_lock = threading.Lock()
 def _get_json(url: str, params: Optional[dict] = None) -> dict:
     full_url = f"{url}?{urlencode(params)}" if params else url
     now = time.monotonic()
+    ttl = _CACHE_TTL_SECONDS
+    if url.endswith(("/scoreboard", "/summary")):
+        key = (params or {}).get("dates", "")
+        month = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m")
+        ttl = 1800 if key and key[:6] < month else 20
     with _cache_lock:
         hit = _cache.get(full_url)
-        if hit and now - hit[0] < _CACHE_TTL_SECONDS:
+        if hit and now - hit[0] < ttl:
             return hit[1]
 
     response = httpx.get(
         full_url,
         headers={"User-Agent": "ReplaysAI/1.0"},
-        timeout=12,
+        timeout=6,
         follow_redirects=True,
     )
     response.raise_for_status()
     data = response.json()
+    # Historical month payloads include large odds, broadcast and leader blocks.
+    # Cache only the scoreboard projection we consume, not 30 full NBA months.
+    if url.endswith("/scoreboard"):
+        if not isinstance(data.get("events"), list):
+            raise ValueError("Missing ESPN events")
+        events = []
+        for event in data["events"]:
+            try:
+                events.append(_compact_event(event))
+            except (TypeError, AttributeError, IndexError):
+                events.append({})  # mark the page partial and preserve valid games
+        data = {"events": events}
 
     with _cache_lock:
         if len(_cache) >= _CACHE_MAX_ENTRIES:
@@ -65,6 +85,22 @@ def _get_json(url: str, params: Optional[dict] = None) -> dict:
                 _cache.pop(stale_key, None)
         _cache[full_url] = (now, data)
     return data
+
+
+def _compact_event(event: dict) -> dict:
+    competition = (event.get("competitions") or [{}])[0]
+    competitors = []
+    for side in competition.get("competitors") or []:
+        team = side.get("team") or {}
+        competitors.append({
+            "id": side.get("id"), "homeAway": side.get("homeAway"), "score": side.get("score"),
+            "team": {k: team.get(k) for k in ("id", "displayName", "shortDisplayName", "abbreviation", "name", "logo")},
+        })
+    return {
+        "id": event.get("id"), "date": event.get("date"), "season": event.get("season"),
+        "status": event.get("status"),
+        "competitions": [{"status": competition.get("status"), "competitors": competitors}],
+    }
 
 
 def get_league_keys(sport: str) -> dict[str, str]:
@@ -105,25 +141,36 @@ def _parse_espn_datetime(raw: str | None) -> str | None:
     try:
         return datetime.fromisoformat(raw.replace("Z", "+00:00")).isoformat()
     except ValueError:
-        return raw
+        return None
 
 
 def _status_from_event(event: dict) -> str:
-    status = ((event.get("status") or {}).get("type") or {})
-    name = (status.get("name") or status.get("state") or "").lower()
-    completed = bool(status.get("completed"))
-    if completed or "final" in name or name in {"post", "postponed"}:
-        return "final"
-    if name in {"in", "live", "inprogress"} or "in_progress" in name:
+    competition = (event.get("competitions") or [{}])[0]
+    status = (competition.get("status") or event.get("status") or {}).get("type") or {}
+    name = (status.get("name") or "").lower()
+    state = (status.get("state") or "").lower()
+    for flag in ("postponed", "canceled", "cancelled", "suspended", "delayed"):
+        if flag in name:
+            return flag
+    if state == "in" or name in {"in", "live", "inprogress"} or "in_progress" in name:
         return "live"
-    return "scheduled"
+    if state == "pre" or "scheduled" in name:
+        return "scheduled"
+    if status.get("completed") is True or (
+        status.get("completed") is None and (name in {"final", "status_final", "post"} or state == "post")
+    ):
+        return "final"
+    return "unknown"
 
 
 def _score_value(raw: object) -> int | None:
     try:
         if raw in (None, ""):
             return None
-        return int(float(str(raw)))
+        if isinstance(raw, dict):
+            raw = raw.get("value")
+        value = float(str(raw))
+        return int(value) if value.is_integer() and value >= 0 else None
     except (TypeError, ValueError):
         return None
 
@@ -136,6 +183,7 @@ def _team_from_competitor(competitor: dict, sport: str) -> dict:
         "external_id": str(external_id),
         "name": team.get("displayName") or team.get("shortDisplayName") or team.get("name"),
         "abbreviation": team.get("abbreviation") or team.get("shortDisplayName"),
+        "logo": team.get("logo") or (team.get("logos") or [{}])[0].get("href"),
         "sport": sport.upper(),
     }
 
@@ -154,18 +202,23 @@ def _event_to_game(event: dict, sport: str) -> dict | None:
     if not event_id:
         return None
 
+    status = _status_from_event(event)
+    scored = status in {"final", "live"}
     home_team = _team_from_competitor(home, sport)
     away_team = _team_from_competitor(away, sport)
     return {
         "id": int(event_id),
         "external_id": event_id,
         "sport": sport.upper(),
-        "status": _status_from_event(event),
+        "status": status,
+        "detail": ((competitions[0].get("status") or event.get("status") or {}).get("type") or {}).get("shortDetail"),
+        "season_year": (event.get("season") or {}).get("year"),
+        "season_type": (event.get("season") or {}).get("type"),
         "game_date": _parse_espn_datetime(event.get("date")),
-        "home_team": {"id": home_team["id"], "name": home_team["name"], "abbreviation": home_team["abbreviation"]},
-        "away_team": {"id": away_team["id"], "name": away_team["name"], "abbreviation": away_team["abbreviation"]},
-        "home_score": _score_value(home.get("score")),
-        "away_score": _score_value(away.get("score")),
+        "home_team": {"id": home_team["id"], "name": home_team["name"], "abbreviation": home_team["abbreviation"], "logo": home_team["logo"]},
+        "away_team": {"id": away_team["id"], "name": away_team["name"], "abbreviation": away_team["abbreviation"], "logo": away_team["logo"]},
+        "home_score": _score_value(home.get("score")) if scored else None,
+        "away_score": _score_value(away.get("score")) if scored else None,
         "video_url": None,
     }
 
@@ -193,83 +246,128 @@ def _season_windows(sport: str, seasons: int) -> list[tuple[str, date_cls, date_
     return _nfl_season_windows(seasons)
 
 
-def _date_range(start: date_cls, end: date_cls) -> str:
-    return f"{start:%Y%m%d}-{end:%Y%m%d}"
+@dataclass
+class GameBatch:
+    games: list[dict]
+    failed: list[str]
 
 
-def fetch_espn_scoreboard(sport: str, date: str | None = None, limit: int = 20) -> list[dict]:
+def _scoreboard_page(sport: str, date: str | None, limit: int) -> GameBatch:
     keys = get_league_keys(sport)
-    # ESPN honors limits well above 100; capping lower truncates multi-week
-    # date ranges mid-window and silently drops the newest games.
     params = {"limit": min(max(limit, 1), 1000)}
     if date:
         params["dates"] = date.replace("-", "") if len(date) == 10 else date
     data = _get_json(f"{ESPN_SITE_BASE}/{keys['sport']}/{keys['league']}/scoreboard", params)
-    games = [_event_to_game(event, sport) for event in data.get("events", [])]
-    return [game for game in games if game][:limit]
-
-
-def fetch_espn_games(sport: str, date: str | None = None, limit: int = 20, seasons: int = 10) -> list[dict]:
-    """Return real ESPN games across the requested date or the last N seasons."""
-    sport_key = sport.upper()
-    if date:
+    if not isinstance(data.get("events"), list):
+        raise ValueError("Missing ESPN events")
+    games = []
+    for event in data["events"]:
         try:
-            return fetch_espn_scoreboard(sport_key, date=date, limit=limit)
-        except Exception:
-            return []
-
-    seen: set[int] = set()
-    games: list[dict] = []
-
-    # Today's scoreboard first: live and just-scheduled games (e.g. tonight's
-    # Finals game) must always be present regardless of season-window slicing.
-    try:
-        for game in fetch_espn_scoreboard(sport_key, limit=50):
-            if game["id"] not in seen:
-                seen.add(game["id"])
+            game = _event_to_game(event, sport)
+            if game and game["game_date"]:
                 games.append(game)
-    except Exception:
-        pass
+        except (TypeError, ValueError, AttributeError):
+            continue
+    if data["events"] and not games:
+        raise ValueError("No readable ESPN events")
+    incomplete = len(games) != len(data["events"]) or len(data["events"]) >= limit
+    return GameBatch(games[:limit], [date or "current"] if incomplete else [])
 
-    per_window = max(1, limit // max(1, seasons))
-    today = date_cls.today()
-    windows = []
-    for _, start, end in reversed(_season_windows(sport_key, seasons)):
-        end = min(end, today)
-        if end >= start:
-            windows.append((start, end))
 
-    def _window_games(window: tuple[date_cls, date_cls]) -> list[dict]:
-        start, end = window
-        end_slice_start = max(start, end - timedelta(days=60))
+def fetch_espn_scoreboard(sport: str, date: str | None = None, limit: int = 20) -> list[dict]:
+    return _scoreboard_page(sport, date, limit).games
+
+
+def calendar_page(sport: str, period: str) -> GameBatch:
+    """Direct YYYY-MM or YYYY-MM-DD lookup. ESPN buckets games by Eastern date."""
+    key = period.replace("-", "")
+    page = _scoreboard_page(sport, key, 400)
+    unique = {}
+    for game in page.games:
+        day = eastern_day(game["game_date"])
+        if day.startswith(period):
+            unique[game["id"]] = game
+        elif not page.failed:
+            page.failed.append(period)
+    return GameBatch(sorted(unique.values(), key=lambda g: g["game_date"]), page.failed)
+
+
+def eastern_day(date: str) -> str:
+    return datetime.fromisoformat(date).astimezone(ZoneInfo("America/New_York")).date().isoformat()
+
+
+def _months(start: date_cls, end: date_cls, count: int) -> list[str]:
+    months = []
+    while end >= start and len(months) < count:
+        months.append(end.strftime("%Y%m"))
+        end = end.replace(day=1) - timedelta(days=1)
+    return months
+
+
+def load_scoreboards(sport: str, date: str | None = None, seasons: int = 1) -> GameBatch:
+    """Merge ESPN's current board and calendar months, retaining successful slices.
+
+    ESPN rejects hyphenated ranges, even a single day expressed as a range.
+    YYYYMM with an explicit limit covers a busy NBA month (default is 100).
+    This is the recent feed. The game archive uses calendar_page independently.
+    """
+    sport = sport.upper()
+    today = datetime.now(ZoneInfo("America/New_York")).date()
+    dates = [date]
+    if not date:
+        windows = [w for w in _season_windows(sport, seasons + 1) if w[1] <= today]
+        for i, (_, start, end) in enumerate(reversed(windows[-seasons:])):
+            dates.extend(_months(start, min(today, end), 6 if not i and sport == "NFL" else 3))
+
+    def read(key: str | None):
         try:
-            # Full range limit: a 60-day slice can exceed 100 games, and ESPN
-            # returns events oldest-first, so a low limit drops the newest games.
-            window_games = fetch_espn_scoreboard(sport_key, date=_date_range(end_slice_start, end), limit=1000)
-            if not window_games:
-                window_games = fetch_espn_scoreboard(sport_key, date=_date_range(start, end), limit=1000)
-            return window_games
-        except Exception:
-            return []
+            return _scoreboard_page(sport, key, 400 if key else 50)
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            logging.warning("ESPN %s scoreboard %s failed: %s", sport, key, type(exc).__name__)
+            return None
 
-    if not windows:
-        return games
-    with ThreadPoolExecutor(max_workers=min(8, len(windows))) as pool:
-        results = list(pool.map(_window_games, windows))
-
-    for window_games in results:
-        added = 0
-        for game in sorted(window_games, key=lambda g: g.get("game_date") or "", reverse=True):
-            if game["id"] in seen:
+    by_id = {}
+    failed = []
+    with ThreadPoolExecutor(max_workers=min(5, len(dates))) as pool:
+        for key, rows in zip(dates, pool.map(read, dates)):
+            if rows is None:
+                failed.append(key or "current")
                 continue
-            seen.add(game["id"])
-            games.append(game)
-            added += 1
-            if len(games) >= limit:
-                return games
-            if added >= per_window:
-                break
-    return games
+            failed.extend(rows.failed)
+            for row in rows.games:
+                # Never replace a current in-progress score with a cached month.
+                existing = by_id.get(row["id"])
+                priority = {"live": 1, "final": 2}
+                if not existing or (existing["status"] == "scheduled" and priority.get(row["status"], 0)):
+                    by_id[row["id"]] = row
+    return GameBatch(list(by_id.values()), failed)
+
+
+def recent_games(games: list[dict], limit: int) -> list[dict]:
+    """Keep live games first, nearest fixtures and most recent finals within budget."""
+    def kickoff(game):
+        return game.get("game_date") or ""
+    live = sorted((g for g in games if g["status"] == "live"), key=kickoff)
+    played = sorted((g for g in games if g["status"] == "final"), key=kickoff, reverse=True)
+    others = sorted((g for g in games if g["status"] not in {"live", "final"}), key=kickoff)
+    slots = max(0, limit - len(live))
+    n = min(len(others), max(slots // 4, slots - len(played)))
+    return (live + played[:slots - n] + others[:n])[:limit]
+
+
+def fetch_espn_games(sport: str, date: str | None = None, limit: int = 20, seasons: int = 1) -> list[dict]:
+    games = load_scoreboards(sport, date, seasons).games
+    if date or seasons == 1:
+        return recent_games(games, limit)
+    # Preserve historical representation even when recent results fill the page.
+    buckets = {}
+    for game in games:
+        buckets.setdefault(game.get("season_year"), []).append(game)
+    quota = max(1, limit // max(len(buckets), 1))
+    sample = [g for group in buckets.values() for g in recent_games(group, quota)]
+    seen = {g["id"] for g in sample}
+    rest = [g for g in games if g["id"] not in seen]
+    return (sample + recent_games(rest, max(0, limit - len(sample))))[:limit]
 
 
 def fetch_espn_team_schedule(sport: str, team_id: str | int, limit: int = 24) -> list[dict]:
@@ -280,20 +378,11 @@ def fetch_espn_team_schedule(sport: str, team_id: str | int, limit: int = 24) ->
     from the playoffs). Pulling the team's own schedule guarantees their recent
     games are available for reels, broadcasts and newsletters.
 
-    Schedule events differ from scoreboard events: status lives on the
-    competition and scores are {value, displayValue} objects, so this parses
-    them directly rather than reusing `_event_to_game`.
     """
     keys = get_league_keys(sport)
     url = f"{ESPN_SITE_BASE}/{keys['sport']}/{keys['league']}/teams/{team_id}/schedule"
     year = _current_season_year(sport)
     games_by_id: dict[int, dict] = {}
-
-    def _sched_score(competitor: dict):
-        score = competitor.get("score")
-        if isinstance(score, dict):
-            score = score.get("value")
-        return _score_value(score)
 
     def _load(params: Optional[dict]) -> None:
         try:
@@ -301,27 +390,9 @@ def fetch_espn_team_schedule(sport: str, team_id: str | int, limit: int = 24) ->
         except Exception:
             return
         for event in data.get("events", []):
-            competition = (event.get("competitions") or [{}])[0]
-            competitors = competition.get("competitors") or []
-            home = next((c for c in competitors if c.get("homeAway") == "home"), None)
-            away = next((c for c in competitors if c.get("homeAway") == "away"), None)
-            event_id = str(event.get("id") or "")
-            if not home or not away or not event_id or int(event_id) in games_by_id:
-                continue
-            home_team = _team_from_competitor(home, sport)
-            away_team = _team_from_competitor(away, sport)
-            games_by_id[int(event_id)] = {
-                "id": int(event_id),
-                "external_id": event_id,
-                "sport": sport.upper(),
-                "status": _status_from_event({"status": competition.get("status") or event.get("status")}),
-                "game_date": _parse_espn_datetime(event.get("date")),
-                "home_team": {"id": home_team["id"], "name": home_team["name"], "abbreviation": home_team["abbreviation"]},
-                "away_team": {"id": away_team["id"], "name": away_team["name"], "abbreviation": away_team["abbreviation"]},
-                "home_score": _sched_score(home),
-                "away_score": _sched_score(away),
-                "video_url": None,
-            }
+            game = _event_to_game(event, sport)
+            if game:
+                games_by_id.setdefault(game["id"], game)
 
     # Default view = current postseason for playoff teams; the explicit regular
     # season query always returns games (including teams that missed the
@@ -353,6 +424,7 @@ def fetch_espn_game(sport: str, event_id: str | int) -> dict | None:
         "id": str(event_id),
         "date": competitions[0].get("date") if competitions else None,
         "status": header.get("status"),
+        "season": header.get("season"),
         "competitions": competitions,
     }
     return _event_to_game(event, sport)
@@ -516,7 +588,7 @@ _NBA_STAT_LINE = [
 # Position-specific NFL stat lines — shown for the player's actual position
 _NFL_STAT_LINE_QB = [
     ("passingYards", "Pass Yds"), ("passingTouchdowns", "Pass TD"),
-    ("completionPct", "Comp%"), ("rushingYards", "Rush Yds"), ("interceptions", "INT"),
+    ("completionPct", "Comp%"), ("rushingYards", "Rush Yds"), ("passesIntercepted", "INT thrown"),
 ]
 _NFL_STAT_LINE_RB = [
     ("rushingYards", "Rush Yds"), ("rushingTouchdowns", "Rush TD"),
@@ -618,85 +690,31 @@ def _flatten_athlete_stats(item: dict, names_by_cat: dict[str, list[str]] | None
     for cat in categories:
         for name, value in zip(names_by_cat.get(cat.get("name"), []), cat.get("values", [])):
             if isinstance(value, (int, float)):
+                if name == "interceptions" and cat.get("name") == "passing":
+                    name = "passesIntercepted"
                 flat[name] = value
     return flat
 
 
-def _athlete_team_abbr(athlete: dict) -> str:
-    return (
-        athlete.get("teamShortName")
-        or ((athlete.get("teams") or [{}])[0].get("abbreviation"))
-        or ((athlete.get("team") or {}).get("abbreviation"))
-        or ""
-    ).upper()
-
-
-def _star_score(sport: str, player: dict, flat: dict[str, float] | None = None) -> float:
-    """Rank likely fan-facing stars instead of raw roster order.
-
-    ESPN's public roster endpoint is not consistently sorted, especially during
-    off-season roster churn. The leaderboard payload is better, but raw stat
-    sums overvalue games played or one-volume category. This score keeps the
-    ordering aligned with what fans expect to pick.
-    """
-    flat = flat or {}
-    position = str(player.get("position") or "").upper()
-    if sport.upper() == "NBA":
-        return (
-            float(flat.get("avgPoints", 0)) * 5.0
-            + float(flat.get("avgAssists", 0)) * 3.0
-            + float(flat.get("avgRebounds", 0)) * 2.2
-            + float(flat.get("avgSteals", 0)) * 6.0
-            + float(flat.get("avgBlocks", 0)) * 5.0
-            + min(float(flat.get("gamesPlayed", 0)), 82) * 0.15
-        )
-
-    offense = (
-        float(flat.get("passingYards", 0)) * 0.018
-        + float(flat.get("passingTouchdowns", 0)) * 5.5
-        + float(flat.get("rushingYards", 0)) * 0.075
-        + float(flat.get("rushingTouchdowns", 0)) * 7.0
-        + float(flat.get("receivingYards", 0)) * 0.075
-        + float(flat.get("receivingTouchdowns", 0)) * 7.0
-    )
-    defense = (
-        float(flat.get("totalTackles", 0)) * 1.1
-        + float(flat.get("sacks", 0)) * 10.0
-        + float(flat.get("interceptions", 0)) * 12.0
-    )
-    position_weight = {
-        "QB": 36.0,
-        "RB": 20.0,
-        "WR": 18.0,
-        "TE": 14.0,
-        "DE": 10.0,
-        "EDGE": 10.0,
-        "LB": 9.0,
-        "CB": 8.0,
-        "S": 7.0,
-        "FS": 7.0,
-        "SS": 7.0,
-    }.get(position, 0.0)
-    return offense + defense + position_weight
-
-
-def _fetch_byathlete_pages(sport: str, max_pages: int = 12) -> tuple[list[dict], dict[str, list[str]]]:
+def _fetch_byathlete_pages(sport: str, max_pages: int = 12) -> tuple[list[dict], dict[str, list[str]], str | None]:
     keys = get_league_keys(sport)
     items: list[dict] = []
     names_by_cat: dict[str, list[str]] = {}
+    season = None
     page = 1
     total_pages = 1
     while page <= min(total_pages, max_pages):
         data = _get_json(
             f"{ESPN_WEB_BASE}/{keys['sport']}/{keys['league']}/statistics/byathlete",
-            {"limit": 25, "page": page},
+            {"limit": 100, "page": page},
         )
         if not names_by_cat:
+            season = (data.get("requestedSeason") or {}).get("displayName")
             names_by_cat = {c.get("name"): c.get("names", []) for c in data.get("categories", [])}
         items.extend(data.get("athletes", []))
         total_pages = int((data.get("pagination") or {}).get("pages") or total_pages)
         page += 1
-    return items, names_by_cat
+    return items, names_by_cat, season
 
 
 def _fallback_roster_score(sport: str, player: dict, position_seen: dict[str, int], index: int) -> float:
@@ -784,7 +802,7 @@ def _fallback_line(flat: dict[str, float]) -> list[dict]:
     line = []
     for key, label in _FALLBACK_STAT_LABELS.items():
         value = flat.get(key)
-        if value:
+        if value is not None:
             line.append({"label": label, "value": round(value, 1) if isinstance(value, float) else value})
         if len(line) >= 5:
             break
@@ -815,7 +833,7 @@ def _nfl_line_from_flat(flat: dict[str, float]) -> list[dict]:
     line = []
     for name, label in spec:
         value = flat.get(name)
-        if value:
+        if value is not None:
             line.append({"label": label, "value": round(value, 1) if isinstance(value, float) else value})
     return line or _fallback_line(flat)
 
@@ -829,7 +847,17 @@ def _current_season_year(sport: str) -> int:
     return today.year + 1 if today.month >= 9 else today.year
 
 
-def _fetch_athlete_stats_direct(sport: str, athlete_id: int) -> dict[str, float]:
+def _fetch_athlete_stats_direct(sport: str, athlete_id: int) -> tuple[str | None, dict[str, float]]:
+    year = _current_season_year(sport)
+    for season in (year, year - 1):
+        flat = _athlete_season_stats(sport, athlete_id, season)
+        if flat:
+            label = str(season) if sport == "NFL" else f"{season - 1}-{str(season)[-2:]}"
+            return label, flat
+    return None, {}
+
+
+def _athlete_season_stats(sport: str, athlete_id: int, year: int) -> dict[str, float]:
     """Direct per-athlete season stats from ESPN's core API.
 
     The older site-API summary endpoint 404s for most non-QB athletes, which is
@@ -837,26 +865,24 @@ def _fetch_athlete_stats_direct(sport: str, athlete_id: int) -> dict[str, float]
     quarterback. The core API resolves cleanly across all positions.
     """
     keys = get_league_keys(sport)
-    year = _current_season_year(sport)
-    for season in (year, year - 1):  # tolerate the season boundary
-        try:
-            data = _get_json(
-                f"{ESPN_CORE_BASE}/{keys['sport']}/leagues/{keys['league']}"
-                f"/seasons/{season}/types/2/athletes/{athlete_id}/statistics",
-            )
-        except Exception:
-            continue
-        cats = (data.get("splits") or {}).get("categories") or []
-        flat: dict[str, float] = {}
-        for cat in cats:
-            for stat in cat.get("stats", []):
-                name = stat.get("name")
-                value = stat.get("value")
-                if name and isinstance(value, (int, float)) and value:
-                    flat[name] = float(value)
-        if flat:
-            return flat
-    return {}
+    try:
+        data = _get_json(
+            f"{ESPN_CORE_BASE}/{keys['sport']}/leagues/{keys['league']}"
+            f"/seasons/{year}/types/2/athletes/{athlete_id}/statistics",
+        )
+    except Exception:
+        return {}
+    cats = (data.get("splits") or {}).get("categories") or []
+    flat: dict[str, float] = {}
+    for cat in cats:
+        for stat in cat.get("stats", []):
+            name = stat.get("name")
+            value = stat.get("value")
+            if name and isinstance(value, (int, float)):
+                if name == "interceptions" and cat.get("name") == "passing":
+                    name = "passesIntercepted"
+                flat[name] = float(value)
+    return flat
 
 
 def fetch_espn_athlete_stats(sport: str, ids: list[int]) -> dict[int, dict]:
@@ -866,9 +892,9 @@ def fetch_espn_athlete_stats(sport: str, ids: list[int]) -> dict[int, dict]:
     if not want:
         return {}
     try:
-        athletes, names_by_cat = _fetch_byathlete_pages(sport_key, max_pages=40)
+        athletes, names_by_cat, season = _fetch_byathlete_pages(sport_key, max_pages=5)
     except Exception:
-        athletes, names_by_cat = [], {}
+        athletes, names_by_cat, season = [], {}, None
 
     spec = _NBA_STAT_LINE if sport_key == "NBA" else None
     out: dict[int, dict] = {}
@@ -899,14 +925,14 @@ def fetch_espn_athlete_stats(sport: str, ids: list[int]) -> dict[int, dict]:
         line = []
         for name, label in stat_spec:
             value = flat.get(name)
-            if value:
+            if value is not None:
                 line.append({"label": label, "value": round(value, 1) if isinstance(value, float) else value})
         if not line:
             line = _fallback_line(flat)
         aid_int = int(aid)
         found.add(aid_int)
         out[aid_int] = {
-            "id": aid_int,
+            "id": aid_int, "season": season,
             "name": athlete.get("displayName"),
             "team": athlete.get("teamShortName") or ((athlete.get("teams") or [{}])[0].get("abbreviation")),
             "line": line[:5],
@@ -920,117 +946,53 @@ def fetch_espn_athlete_stats(sport: str, ids: list[int]) -> dict[int, dict]:
     if missing:
         with ThreadPoolExecutor(max_workers=8) as pool:
             results = pool.map(lambda aid: (aid, _fetch_athlete_stats_direct(sport_key, aid)), missing)
-        for athlete_id, flat in results:
+        for athlete_id, (season, flat) in results:
             if not flat:
                 continue
             if sport_key == "NBA":
                 line = []
                 for name, label in _NBA_STAT_LINE:
                     value = flat.get(name)
-                    if value:
+                    if value is not None:
                         line.append({"label": label, "value": round(value, 1) if isinstance(value, float) else value})
                 if not line:
                     line = _fallback_line(flat)
             else:
                 line = _nfl_line_from_flat(flat)
             if line:
-                out[athlete_id] = {"id": athlete_id, "name": None, "team": None, "line": line[:5]}
+                out[athlete_id] = {"id": athlete_id, "name": None, "team": None, "season": season, "line": line[:5]}
 
     return out
 
 
-def fetch_espn_team_stars(sport: str, team_id: str | int, limit: int = 10) -> list[dict]:
-    """Top fan-facing players for a team.
-
-    Prefer ESPN's by-athlete leaderboard filtered to the team abbreviation. It
-    is usually more reliable than the roster page for "who are the stars?".
-    Fill with roster players only if the leaderboard lacks depth.
-    """
-    keys = get_league_keys(sport)
-    sport_key = sport.upper()
-    roster = fetch_espn_team_roster(sport_key, team_id, limit=80)
-    team_abbr = (roster[0].get("team") if roster else "") or ""
-    team_name = (roster[0].get("team_name") if roster else "") or ""
-    by_id = {p["id"]: p for p in roster}
-    stars: list[dict] = []
-    seen: set[int] = set()
-
-    if team_abbr:
-        try:
-            athletes, names_by_cat = _fetch_byathlete_pages(sport_key)
-            for item in athletes:
-                athlete = item.get("athlete") or {}
-                aid = athlete.get("id")
-                if not aid or _athlete_team_abbr(athlete) != team_abbr.upper():
-                    continue
-                position = athlete.get("position") or {}
-                flat = _flatten_athlete_stats(item, names_by_cat)
-                player = {
-                    "id": int(aid),
-                    "name": athlete.get("displayName") or athlete.get("fullName"),
-                    "position": position.get("abbreviation") or position.get("name"),
-                    "jersey": athlete.get("jersey"),
-                    "team": team_abbr,
-                    "team_name": team_name,
-                    "sport": sport_key,
-                    "headshot": (athlete.get("headshot") or {}).get("href"),
-                    "_score": _star_score(sport_key, {
-                        "position": position.get("abbreviation") or position.get("name"),
-                    }, flat),
-                }
-                if not player["name"]:
-                    continue
-                roster_player = by_id.get(player["id"])
-                if roster_player:
-                    player = {**roster_player, **{k: v for k, v in player.items() if v}}
-                stars.append(player)
-        except Exception:
-            pass
-
-    for player in sorted(stars, key=lambda p: p.get("_score", 0), reverse=True):
-        seen.add(player["id"])
-    ranked = sorted(stars, key=lambda p: p.get("_score", 0), reverse=True)
-
-    position_seen: dict[str, int] = {}
+def fetch_espn_team_stars(sport: str, team_id: str | int, limit: int | None = 10) -> list[dict]:
+    """Offer familiar names and a position mix from one current roster request."""
+    roster = fetch_espn_team_roster(sport, team_id, limit=None)
+    positions: dict[str, int] = {}
     for index, player in enumerate(roster):
-        if player["id"] in seen:
-            continue
-        player = {**player, "_score": _fallback_roster_score(sport_key, player, position_seen, index)}
-        if sport_key == "NBA":
-            # Injured or off-cycle stars can disappear from ESPN's by-athlete
-            # leaderboard while still being the players fans expect to follow.
-            player["_score"] += 250
-        ranked.append(player)
-        seen.add(player["id"])
-
-    if sport_key == "NFL":
-        ranked.sort(key=lambda p: p.get("_score", 0), reverse=True)
-    elif roster:
-        roster_order = {player["id"]: index for index, player in enumerate(roster)}
-        ranked.sort(key=lambda p: (-p.get("_score", 0), roster_order.get(p["id"], 999)))
-
-    if len(ranked) < limit:
-        for index, player in enumerate(roster):
-            if player["id"] in seen:
-                continue
-            player = {**player, "_score": _fallback_roster_score(sport_key, player, position_seen, index)}
-            ranked.append(player)
+        player["_score"] = _fallback_roster_score(sport, player, positions, index)
+    abbr = roster[0].get("team") if roster else None
+    featured = _presentation_players(sport, abbr or "", roster, limit or 10)
+    if limit is not None:
+        return featured
+    # Include backups, specialists, linemen and inactive players, too.
+    seen = {p["id"] for p in featured}
+    for player in roster:
+        if player["id"] not in seen:
+            player.pop("_score", None)
+            featured.append(player)
             seen.add(player["id"])
+    return featured
 
-    return _presentation_players(sport_key, team_abbr, ranked, limit)
 
-
-def fetch_espn_team_roster(sport: str, team_id: str | int, limit: int = 60) -> list[dict]:
+def fetch_espn_team_roster(sport: str, team_id: str | int, limit: int | None = 60) -> list[dict]:
     """Real ESPN roster for a single team so the demo can offer player follows
     grouped by the teams a fan picked."""
     keys = get_league_keys(sport)
     sport_key = sport.upper()
-    try:
-        data = _get_json(
-            f"{ESPN_SITE_BASE}/{keys['sport']}/{keys['league']}/teams/{team_id}/roster"
-        )
-    except Exception:
-        return []
+    data = _get_json(f"{ESPN_SITE_BASE}/{keys['sport']}/{keys['league']}/teams/{team_id}/roster")
+    if not isinstance(data.get("athletes"), list):
+        raise ValueError("Missing ESPN roster")
 
     team_block = data.get("team") or {}
     team_abbr = team_block.get("abbreviation")
@@ -1052,47 +1014,18 @@ def fetch_espn_team_roster(sport: str, team_id: str | int, limit: int = 60) -> l
         position = (athlete.get("position") or {})
         players.append({
             "id": int(athlete.get("id")),
-            "name": athlete.get("displayName") or athlete.get("fullName"),
+            "name": athlete.get("displayName") or athlete.get("fullName") or "Unnamed player",
             "position": position.get("abbreviation") or position.get("name"),
             "jersey": athlete.get("jersey"),
             "team": team_abbr,
             "team_name": team_name,
+            "status": (athlete.get("status") or {}).get("name"),
             "sport": sport_key,
             "headshot": (athlete.get("headshot") or {}).get("href"),
         })
-        if len(players) >= limit:
+        if limit is not None and len(players) >= limit:
             break
 
-    # Keep roster fallback roughly star-biased when no leaderboard is available.
-    try:
-        stats = fetch_espn_athlete_stats(sport_key, [p["id"] for p in players])
-        def _star(p: dict) -> float:
-            flat = {
-                {
-                    "PPG": "avgPoints",
-                    "RPG": "avgRebounds",
-                    "APG": "avgAssists",
-                    "SPG": "avgSteals",
-                    "BPG": "avgBlocks",
-                    "GP": "gamesPlayed",
-                    "Pass Yds": "passingYards",
-                    "Pass TD": "passingTouchdowns",
-                    "Rush Yds": "rushingYards",
-                    "Rush TD": "rushingTouchdowns",
-                    "Rec Yds": "receivingYards",
-                    "Rec TD": "receivingTouchdowns",
-                    "Tackles": "totalTackles",
-                    "Sacks": "sacks",
-                    "INT": "interceptions",
-                }.get(s.get("label"), ""): s.get("value")
-                for s in stats.get(p["id"], {}).get("line", [])
-                if isinstance(s.get("value"), (int, float))
-            }
-            flat.pop("", None)
-            return _star_score(sport_key, p, flat)
-        players.sort(key=_star, reverse=True)
-    except Exception:
-        pass
     return players
 
 
@@ -1222,3 +1155,79 @@ def fetch_espn_athletes(sport: str, limit: int = 80) -> list[dict]:
         if card:
             athletes.append(card)
     return athletes
+
+
+def fetch_standings(sport: str) -> list[dict]:
+    """Use ESPN's league records, independent of the feed's date and result limits."""
+    keys = get_league_keys(sport)
+    data = _get_json(f"https://site.api.espn.com/apis/v2/sports/{keys['sport']}/{keys['league']}/standings")
+    season = (data.get("season") or {}).get("displayName")
+    rows = []
+    for conference in data["children"]:
+        for entry in conference["standings"]["entries"]:
+            team = entry["team"]
+            stats = {stat["name"]: stat.get("value") for stat in entry["stats"]}
+            wins = _score_value(stats.get("wins"))
+            losses = _score_value(stats.get("losses"))
+            ties = _score_value(stats.get("ties")) if sport == "NFL" else None
+            pct = stats.get("winPercent")
+            if wins is None or losses is None:
+                continue
+            rows.append({
+                "team_id": int(team["id"]), "name": team["displayName"],
+                "abbreviation": team["abbreviation"], "season": season,
+                "conference": conference.get("name"), "division": "",
+                "wins": wins, "losses": losses, "ties": ties,
+                "win_pct": round(pct, 3) if (wins or losses or ties) and isinstance(pct, (float, int)) else None,
+            })
+    return sorted(rows, key=lambda row: (row["win_pct"] is None, -(row["win_pct"] or 0), row["name"]))
+
+
+# Key by ESPN's stat name, never a column offset. Passing and defensive
+# interceptions share a key, so disambiguate those at the category boundary.
+_BOX_STATS = {
+    "passingYards": "Passing yards", "passingTouchdowns": "Passing TDs",
+    "rushingYards": "Rushing yards", "rushingAttempts": "Carries",
+    "rushingTouchdowns": "Rushing TDs", "receivingYards": "Receiving yards",
+    "receptions": "Receptions", "receivingTargets": "Targets", "receivingTouchdowns": "Receiving TDs",
+    "totalTackles": "Tackles", "sacks": "Sacks", "totalKickingPoints": "Kicking points",
+    "points": "Points", "assists": "Assists", "rebounds": "Rebounds",
+    "steals": "Steals", "blocks": "Blocks", "turnovers": "Turnovers",
+}
+
+
+def extract_box_scores(summary: dict) -> list[dict]:
+    """Keep reported zeros and signed yardage. Omit blanks, DNPs and non-numbers."""
+    import math
+
+    players = {}
+    for block in (summary.get("boxscore") or {}).get("players") or []:
+        team = (block.get("team") or {}).get("abbreviation")
+        if not team:
+            continue
+        for group in block.get("statistics") or []:
+            for row in group.get("athletes") or []:
+                athlete = row.get("athlete") or {}
+                aid = str(athlete.get("id") or "")
+                if not aid.isdigit() or not athlete.get("displayName") or row.get("didNotPlay"):
+                    continue
+                stats = {}
+                for key, raw in zip(group.get("keys") or [], row.get("stats") or []):
+                    label = _BOX_STATS.get(key)
+                    if key == "interceptions":
+                        label = "INTs thrown" if group.get("name") == "passing" else "Interceptions"
+                    if not label:
+                        continue
+                    try:
+                        value = float(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    if math.isfinite(value):
+                        stats[label] = value
+                if stats:
+                    player = players.setdefault((team, aid), {
+                        "id": int(aid), "name": athlete["displayName"], "team": team, "stats": {},
+                        "headshot": (athlete.get("headshot") or {}).get("href"),
+                    })
+                    player["stats"].update(stats)
+    return list(players.values())

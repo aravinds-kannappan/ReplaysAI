@@ -1,0 +1,24 @@
+.flight-strip {
+  background:radial-gradient(ellipse at 50% 130%,var(--wash,#154463),transparent 85%),#07101f;
+  color:var(--signal,#5cdbfd); position:relative; isolation:isolate;
+  height:82px; border:1px solid #ffffff1c; border-radius:14px; overflow:hidden;
+}
+.arena { position:absolute; inset:0; width:100%; height:100%; pointer-events:none; }
+.flight { position:relative; width:100%; height:64px; display:block; pointer-events:none; top:8px; }
+.flight-ball { filter:drop-shadow(0 2px 5px #000b); }
+.lp-nav .flight-strip { flex:1; min-width:0; max-width:500px; margin:0 4vw; height:64px; }
+.lp-nav .flight { top:0; }
+.lp .lp-nav { padding-block:6px; }
+.dash-main > .flight-strip { position:sticky; top:0; z-index:4; margin:14px 0 18px; box-shadow:0 5px 18px #03050a55; }
+@media(max-width:680px) {
+  .lp-nav .flight-strip { margin:0 8px; }
+  .lp .lp-nav-link { display:none; }
+  .dash-main > .flight-strip { height:66px; margin:6px 0 10px; }
+  .dash-main .flight { top:0; }
+  .flight-strip .arena { width:165%; left:-32.5%; }
+}
+@media(max-width:425px) {
+  .lp .lp-nav-brand img {display:none}
+  .lp .lp-nav-brand {gap:0}
+  .lp .lp-nav-cta {padding:9px 12px;}
+}

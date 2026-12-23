@@ -52,7 +52,7 @@ def _fallback_handle(device_id: str) -> str:
 # ── picks ────────────────────────────────────────────────────────────────────
 
 def save_pick(device_id: str, game_id: int, team_id: int,
-              sport: str | None = None, game_date: str | None = None) -> dict:
+              sport: str | None = None, game_date: str | None = None) -> dict | None:
     """Store (or update, while still unresolved) a fan's pick for a game."""
     pick = {
         "game_id": game_id,
@@ -66,7 +66,7 @@ def save_pick(device_id: str, game_id: int, team_id: int,
         "points_earned": 0,
     }
     if not store_enabled():
-        return pick
+        return None
     try:
         r = get_redis()
         existing = r.hget(_picks_key(device_id), str(game_id))
@@ -76,10 +76,11 @@ def save_pick(device_id: str, game_id: int, team_id: int,
             if prev.get("resolved"):
                 return prev
             pick["created_at"] = prev.get("created_at", pick["created_at"])
-        r.hset(_picks_key(device_id), str(game_id), json.dumps(pick))
+        if r.hset(_picks_key(device_id), str(game_id), json.dumps(pick)) is None:
+            return None
         _ensure_profile(device_id)
     except Exception:
-        pass
+        return None
     return pick
 
 
@@ -172,7 +173,7 @@ def _badges(correct: int, total: int, best_streak: int) -> list[dict]:
 def get_profile(device_id: str) -> dict:
     """Real points/streak/badges for a device. Zeros when the store is off."""
     base = {
-        "device_id": device_id, "display_name": None,
+        "device_id": device_id, "display_name": None, "scoring_available": False,
         "total_points": 0, "correct_predictions": 0, "total_predictions": 0,
         "prediction_accuracy": 0.0, "login_streak": 0, "best_streak": 0, "badges": [],
     }
@@ -186,6 +187,7 @@ def get_profile(device_id: str) -> dict:
         total = int(prof.get("total", 0))
         best_streak = int(prof.get("best_streak", 0))
         base.update({
+            "scoring_available": True,
             "display_name": prof.get("display_name"),
             "total_points": int(points),
             "correct_predictions": correct,

@@ -1,3 +1,4 @@
+import Flight from "../components/Flight";
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import axios from "axios";
@@ -39,7 +40,7 @@ function ScoreMarquee() {
     axios.get(apiPath("/api/feed"), { params: { limit: 60 } })
       .then((r) => {
         if (!alive) return;
-        const g = ((r.data?.games ?? []) as TickGame[]).filter((x) => x.status === "final" && x.away_score != null).slice(0, 16);
+        const g = ((r.data?.games ?? []) as TickGame[]).filter((x) => x.status === "final" && x.away_score != null && x.home_score != null).slice(0, 16);
         setGames(g);
       })
       .catch(() => { /* decorative — hide on failure */ });
@@ -87,6 +88,7 @@ function AgentsViz() {
   ];
   return (
     <div className="viz viz-agents">
+      <span className="desk-note">Illustrative breakdown</span>
       {rows.map((r, i) => (
         <div className="vz-agent" key={r.name} style={{ animationDelay: `${i * 0.12}s` }}>
           <span className="vz-dot" />
@@ -165,10 +167,11 @@ export default function Landing() {
           <img src="/replaysai-logo.svg" alt="" />
           Replays<b>AI</b>
         </Link>
+        <Flight sport="NFL" />
         <div className="lp-nav-links">
           <a href="#features" className="lp-nav-link">Features</a>
           <a href="#how" className="lp-nav-link">How it works</a>
-          <Link to="/onboarding" className="lp-nav-cta">Try the demo</Link>
+          <Link to="/onboarding" className="lp-nav-cta">Get started</Link>
         </div>
       </nav>
 
@@ -179,8 +182,7 @@ export default function Landing() {
             <span className="lp-eyebrow"><span className="lp-eyebrow-dot" /> Your personalized sports desk</span>
             <h1>The game,<br /><span className="lp-grad">decoded</span> for<br />your teams.</h1>
             <p className="lp-hero-sub">
-              Real ESPN data for the NBA and NFL teams you follow — every position, animated voiced reels,
-              key-play breakdowns, in-browser broadcasts and a weekly digest. No signup. Pick your teams and go.
+              Follow NBA and NFL scores, chart a player’s last ten games or revisit a playoff run with ESPN data. No signup. Pick your teams and go.
             </p>
             <div className="lp-cta-row">
               <Link to="/onboarding" className="lp-btn-primary">Pick your teams →</Link>
@@ -202,7 +204,7 @@ export default function Landing() {
         <p data-reveal>Most apps give you <em>a scoreboard.</em></p>
         <p data-reveal>ReplaysAI gives you <span className="lp-grad">a full sports desk</span> — agents, reels,
           broadcasts, stats and a newsletter, tuned to the exact teams and players you follow.</p>
-        <p data-reveal className="lp-manifesto-small">Every position. Every game. Every week.</p>
+        <p data-reveal className="lp-manifesto-small">From tipoff to the final whistle.</p>
       </section>
 
       {/* Features — full-bleed alternating rows */}
