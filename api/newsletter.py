@@ -251,9 +251,9 @@ def generate_newsletter(body: NewsletterBody):
         "share_token": share_token,
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
-    # Persist so the public /share link resolves. Best effort: a missing store
-    # never blocks the digest from rendering, the share link just won't resolve.
-    store.save_newsletter(share_token, payload)
+    # A digest can still render without storage, but do not advertise a broken link.
+    if not store.save_newsletter(share_token, payload):
+        payload.pop("share_token", None)
     return payload
 
 

@@ -1,10 +1,11 @@
 from typing import Optional
 
-from fastapi import APIRouter, Query
+import httpx
+from fastapi import APIRouter, HTTPException, Query
 
 from cache.redis_client import cache_get, cache_set
 from api.espn_public import (
-    fetch_espn_games, fetch_espn_teams, fetch_espn_team_stars, fetch_espn_athlete_stats,
+    _get_json, fetch_standings, fetch_espn_teams, fetch_espn_team_stars, fetch_espn_athlete_stats,
 )
 
 router = APIRouter(prefix="/api", tags=["rankings"])
@@ -17,41 +18,18 @@ def get_rankings(sport: Optional[str] = Query(None)):
     sports = [sport.upper()] if sport else ["NBA", "NFL"]
     result = {}
     for sport_key in sports:
-        cache_key = f"rankings:espn:{sport_key}"
+        cache_key = f"rankings:records:v2:{sport_key}"
         cached = cache_get(cache_key)
         if cached:
             result[sport_key] = cached
             continue
 
-        teams = {team["abbreviation"]: {**team, "wins": 0, "losses": 0} for team in fetch_espn_teams(sport_key)}
-        for game in fetch_espn_games(sport_key, limit=100, seasons=1):
-            if game.get("status") != "final":
-                continue
-            home = game.get("home_team", {}).get("abbreviation")
-            away = game.get("away_team", {}).get("abbreviation")
-            home_score = game.get("home_score")
-            away_score = game.get("away_score")
-            if home not in teams or away not in teams or home_score is None or away_score is None:
-                continue
-            winner, loser = (home, away) if home_score > away_score else (away, home)
-            teams[winner]["wins"] += 1
-            teams[loser]["losses"] += 1
-
-        standings = []
-        for team in teams.values():
-            total = team["wins"] + team["losses"]
-            standings.append({
-                "team_id": team["id"],
-                "name": team["name"],
-                "abbreviation": team["abbreviation"],
-                "conference": team.get("conference") or "",
-                "division": team.get("division") or "",
-                "wins": team["wins"],
-                "losses": team["losses"],
-                "win_pct": round(team["wins"] / total, 3) if total else 0,
-            })
-        standings = sorted(standings, key=lambda row: (-row["wins"], row["name"]))
-        cache_set(cache_key, standings, ttl=STANDINGS_TTL)
+        try:
+            standings = fetch_standings(sport_key)
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise HTTPException(503, "ESPN standings unavailable") from exc
+        if standings:
+            cache_set(cache_key, standings, ttl=STANDINGS_TTL)
         result[sport_key] = standings
     return result
 
@@ -62,14 +40,37 @@ def get_teams(sport: Optional[str] = Query(None)):
     teams = []
     for sport_key in sports:
         teams.extend(fetch_espn_teams(sport_key))
+    if not teams:
+        raise HTTPException(503, "Team directory unavailable")
     return teams
 
 
 @router.get("/teams/{team_id}/players")
-def get_team_players(team_id: int, sport: str = Query(...)):
-    """Top 10 star players for one team (ranked by season production), used by the
-    demo's per-team player follow picker."""
-    return fetch_espn_team_stars(sport.upper(), team_id, limit=10)
+def get_team_players(team_id: int, sport: str = Query(...), full: bool = False):
+    """One ESPN roster read. Full mode keeps suggestions first and includes every position."""
+    try:
+        return fetch_espn_team_stars(sport.upper(), team_id, limit=None if full else 10)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(503, "ESPN roster unavailable") from exc
+
+
+@router.get("/players/search")
+def search_players(sport: str = Query(..., pattern="^(NFL|NBA)$"), q: str = Query(..., min_length=2, max_length=64)):
+    """League-scoped ESPN suggestions without crawling all team rosters."""
+    try:
+        data = _get_json("https://site.web.api.espn.com/apis/search/v2",
+                         {"query": q, "type": "player", "limit": 40})
+        results = {}
+        for group in data["results"]:
+            for row in group.get("contents", []):
+                aid = str(row.get("uid", "")).split("~a:")[-1]
+                if not aid.isdigit() or row.get("defaultLeagueSlug") != sport.lower():
+                    continue
+                results[aid] = {"id": int(aid), "name": row.get("displayName"),
+                                "team": row.get("subtitle"), "headshot": (row.get("image") or {}).get("default")}
+        return list(results.values())[:10]
+    except (httpx.HTTPError, KeyError, AttributeError, TypeError, ValueError) as exc:
+        raise HTTPException(503, "Player search unavailable") from exc
 
 
 @router.get("/team-reel")
@@ -90,7 +91,7 @@ def get_player_stats(sport: str = Query(...), ids: str = Query("")):
 
 
 @router.get("/players/{player_id}")
-def get_player(player_id: int):
-    from fastapi import HTTPException
+def get_player(player_id: int, sport: str = Query("NBA", pattern="^(NBA|NFL)$"), season: int | None = None):
+    from api.player_log import player_log
 
-    raise HTTPException(status_code=404, detail=f"Player {player_id} is not available from the ESPN team feed")
+    return player_log(sport, player_id, season)

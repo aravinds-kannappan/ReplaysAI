@@ -4,10 +4,10 @@ import { apiPath } from "../lib/api";
 
 type Badge = { slug: string; name: string; icon: string };
 
-// Server-owned earned state (points/streak/badges). Zeros when no store is
-// configured or the request fails, so the dashboard never blocks on it.
+// Keep local favorites usable when scoring is unavailable.
 async function fetchProfileStats() {
-  const zero = {
+  const unavailable = {
+    scoring_available: false,
     total_points: 0, login_streak: 0, best_streak: 0,
     prediction_accuracy: 0, correct_predictions: 0, total_predictions: 0,
     badges: [] as Badge[], display_name: null as string | null,
@@ -15,6 +15,7 @@ async function fetchProfileStats() {
   try {
     const { data } = await axios.get(apiPath("/api/users/me"));
     return {
+      scoring_available: data.scoring_available === true,
       total_points: data.total_points ?? 0,
       login_streak: data.login_streak ?? 0,
       best_streak: data.best_streak ?? 0,
@@ -25,7 +26,7 @@ async function fetchProfileStats() {
       display_name: (data.display_name ?? null) as string | null,
     };
   } catch {
-    return zero;
+    return unavailable;
   }
 }
 
@@ -45,6 +46,7 @@ export type FollowedPlayer = {
   team_name?: string | null;
   sport: string;
   headshot?: string | null;
+  status?: string | null;
 };
 
 const TEAMS_KEY = "replaysai:teams";
@@ -85,9 +87,9 @@ export function getLocalFollowedPlayers(): FollowedPlayer[] {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(PLAYERS_KEY) || "[]");
     if (!Array.isArray(parsed)) return [];
-    const unique = new Map<number, FollowedPlayer>();
+    const unique = new Map<string, FollowedPlayer>();
     parsed.forEach((player) => {
-      if (player?.id && player?.name) unique.set(player.id, player);
+      if (player?.id && player?.name) unique.set(`${player.sport}:${player.id}`, player);
     });
     return [...unique.values()];
   } catch {
@@ -97,8 +99,8 @@ export function getLocalFollowedPlayers(): FollowedPlayer[] {
 
 export function setLocalFollowedPlayers(players: FollowedPlayer[]) {
   if (typeof window === "undefined") return;
-  const unique = new Map<number, FollowedPlayer>();
-  players.forEach((player) => unique.set(player.id, player));
+  const unique = new Map<string, FollowedPlayer>();
+  players.forEach((player) => unique.set(`${player.sport}:${player.id}`, player));
   window.localStorage.setItem(PLAYERS_KEY, JSON.stringify([...unique.values()]));
 }
 
@@ -119,6 +121,7 @@ export function useCurrentUser() {
         email: null,
         avatar_url: null,
         bio: null,
+        scoring_available: stats.scoring_available,
         total_points: stats.total_points,
         login_streak: stats.login_streak,
         best_streak: stats.best_streak,

@@ -6,7 +6,7 @@ from fastapi import APIRouter, HTTPException, Query
 from api.espn_public import (
     extract_summary_leaders,
     extract_summary_plays,
-    fetch_espn_games,
+    load_scoreboards, recent_games,
     fetch_espn_game_by_id,
     fetch_espn_summary_by_id,
 )
@@ -30,31 +30,34 @@ def _parse_favorite_keys(raw: str | None) -> set[tuple[str, str]]:
 def _game_team_keys(game: dict) -> set[tuple[str, str]]:
     sport = game.get("sport", "").upper()
     return {
-        (sport, (game.get("home_team") or {}).get("abbreviation", "").upper()),
-        (sport, (game.get("away_team") or {}).get("abbreviation", "").upper()),
+        (sport, ((game.get("home_team") or {}).get("abbreviation") or "").upper()),
+        (sport, ((game.get("away_team") or {}).get("abbreviation") or "").upper()),
     }
 
 
 @router.get("/feed")
 def get_personalized_feed(
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=500),
     favorite_teams: str | None = Query(None),
+    sport: str | None = Query(None, pattern="^(NFL|NBA)$"),
 ):
     favorite_keys = _parse_favorite_keys(favorite_teams)
-    rows = []
-    # When filtering by favorites, keep everything each season window returns
-    # (the scoreboard call fetches up to 100 games regardless), otherwise a
-    # per-window truncation leaves only finals games and favorite teams that
-    # missed deep playoff runs never show up.
-    fetch_limit = 1000 if favorite_keys else limit
-    for sport in ("NBA", "NFL"):
-        for game in fetch_espn_games(sport, limit=fetch_limit, seasons=10):
-            if favorite_keys and not (favorite_keys & _game_team_keys(game)):
-                continue
-            rows.append(game)
-    rows = sorted(rows, key=lambda game: game.get("game_date") or "", reverse=True)[:limit]
+    sports = [sport] if sport else [s for s in ("NBA", "NFL") if not favorite_keys or any(k[0] == s for k in favorite_keys)]
+    rows, failures = [], []
+    for league in sports:
+        batch = load_scoreboards(league)
+        failures.extend(f"{league}:{key}" for key in batch.failed)
+        keys = {k for k in favorite_keys if k[0] == league}
+        rows.extend(g for g in batch.games
+                    if g.get("season_type") != 1 and (not keys or keys & _game_team_keys(g)))
+    if failures and not rows:
+        raise HTTPException(503, "ESPN scoreboards unavailable for this selection")
     return {
-        "games": rows,
+        "games": recent_games(rows, limit),
+        "source": "ESPN",
+        "partial": bool(failures),
+        "unavailable": failures,
+        "truncated": len(rows) > limit,
         "favorite_team_ids": [],
         "favorite_team_keys": [f"{sport}:{abbr}" for sport, abbr in sorted(favorite_keys)],
         "onboarded": bool(favorite_keys),

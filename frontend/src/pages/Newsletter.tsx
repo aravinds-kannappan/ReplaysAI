@@ -143,6 +143,10 @@ export default function NewsletterPage() {
         </div>
       </header>
 
+      {!generating && newsletter && !newsletter.share_token && (
+        <p className="nl-share-unavailable no-print" role="status">Share link unavailable right now. You can still download this digest.</p>
+      )}
+
       {generating && (
         <div className="nl-generating">
           <div className="nl-gen-spinner" />

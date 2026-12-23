@@ -1,9 +1,4 @@
-"""Personalized feed generation orchestration.
-
-This endpoint is intentionally slower than a normal data fetch. It represents
-the moment after a fan picks teams and star players, when the backend runs the
-specialist Anthropic agents before the dashboard opens.
-"""
+"""Optional agent handoffs. Local preferences can open the feed immediately."""
 from __future__ import annotations
 
 import time
@@ -20,7 +15,6 @@ router = APIRouter(prefix="/api/personalization", tags=["personalization"])
 class PersonalizationBody(BaseModel):
     teams: list[dict[str, Any]] = Field(default_factory=list)
     players: list[dict[str, Any]] = Field(default_factory=list)
-    min_seconds: int = 32
 
 
 AGENT_TASKS = [
@@ -70,14 +64,10 @@ def _anthropic_agent(agent: str, task: str, teams: list[dict], players: list[dic
 @router.post("/generate")
 def generate_personalized_feed(body: PersonalizationBody):
     start = time.monotonic()
-    min_seconds = max(30, min(60, body.min_seconds))
     outputs = [
         {"agent": name, "content": _anthropic_agent(name, task, body.teams, body.players)}
         for name, task in AGENT_TASKS
     ]
-    remaining = min_seconds - (time.monotonic() - start)
-    if remaining > 0:
-        time.sleep(remaining)
     return {
         "status": "ready",
         "provider": "anthropic" if get_settings().anthropic_api_key else "fallback",

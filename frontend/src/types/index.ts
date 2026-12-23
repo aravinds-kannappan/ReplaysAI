@@ -1,4 +1,5 @@
 export interface TeamInfo {
+  logo?: string | null;
   id: number;
   name: string | null;
   abbreviation: string | null;
@@ -9,6 +10,9 @@ export interface Game {
   external_id?: string;
   sport: string;
   status: string;
+  detail?: string;
+  season_type?: number;
+  season_year?: number;
   game_date: string | null;
   home_team: TeamInfo;
   away_team: TeamInfo;

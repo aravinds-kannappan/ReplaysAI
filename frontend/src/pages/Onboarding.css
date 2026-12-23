@@ -16,7 +16,7 @@
   position: absolute;
   top: -10%;
   left: 50%;
-  width: 720px;
+  width: min(100%,720px);
   height: 720px;
   transform: translateX(-50%);
   background: radial-gradient(circle, var(--accent-glow) 0%, transparent 62%);
@@ -288,58 +288,6 @@
   color: var(--text-muted);
 }
 
-/* ── Building screen ── */
-.wz-building {
-  text-align: center;
-  padding: 72px 20px;
-  animation: fadeUp 0.45s ease;
-  max-width: 520px;
-  margin: 0 auto;
-}
-.wz-building h2 { font-size: clamp(1.6rem, 3.5vw, 2rem); font-weight: 800; margin: 26px 0 10px; letter-spacing: -0.02em; }
-.wz-building > p { color: var(--text-2); margin-bottom: 32px; line-height: 1.6; }
-.wz-building-orb { position: relative; width: 76px; height: 76px; margin: 0 auto; }
-.wz-building-orb span {
-  position: absolute;
-  inset: 0;
-  border: 2px solid transparent;
-  border-top-color: var(--accent);
-  border-radius: 50%;
-  animation: spin 1s linear infinite;
-}
-.wz-building-orb span:nth-child(2) { inset: 11px; border-top-color: var(--accent-2); animation-duration: 1.4s; }
-.wz-building-orb span:nth-child(3) { inset: 22px; border-top-color: #67e8f9; animation-duration: 0.8s; }
-.wz-jobs {
-  display: inline-flex;
-  flex-direction: column;
-  gap: 14px;
-  text-align: left;
-}
-.wz-job {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  color: var(--text-muted);
-  font-size: 0.95rem;
-  opacity: 0.5;
-  transition: opacity var(--med), color var(--med);
-}
-.wz-job.active, .wz-job.done { opacity: 1; color: var(--text); }
-.wz-job-dot {
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  border: 1.5px solid var(--border2);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-size: 0.7rem;
-  color: #fff;
-  flex-shrink: 0;
-}
-.wz-job.done .wz-job-dot { background: var(--grad); border-color: transparent; }
-.wz-job.active .wz-job-dot { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-dim); }
-
 /* ── Responsive ── */
 @media (max-width: 640px) {
   .wizard { padding-top: 80px; }
@@ -348,3 +296,37 @@
   .wz-nav { flex-direction: column-reverse; }
   .wz-nav button { width: 100%; }
 }
+
+.wizard .wz-league-card, .wizard .wz-team-card, .wizard .wz-league-card strong, .wizard .wz-team-card strong { color:#f5f8ff; }
+.wizard .wz-league-card { position:relative; overflow:hidden; background:radial-gradient(ellipse at 50% -5%, #123d58, #0f182a 78%); }
+.wizard .wz-league-card:nth-child(2) { background:radial-gradient(ellipse at 50% -5%, #16514a, #0e1929 78%); }
+.wizard .wz-league-card:nth-child(3) { background:radial-gradient(ellipse at 50% -5%, #403163, #0f182a 78%); }
+.wizard .wz-league-card .wz-league-emoji { font-size:2.8rem; margin-bottom:8px; transition:transform .4s; }
+.wizard .wz-league-card:is(:hover,:focus-visible) .wz-league-emoji { transform:translateY(-6px) rotate(-14deg); }
+.wizard .wz-team-card { position:relative; }
+.wizard .wz-team-card span { font-size:.8rem; }
+.wizard .wz-team-card strong { font-size:1rem; }
+.wizard .wz-team-card.on::after { content:"✓"; position:absolute; top:6px; right:8px; color:#63f0d0; font-weight:800; }
+.wizard .wz-player-chip { min-height:40px; }
+.wizard .wz-player-chip.on, .wizard .wz-team-card.on { background:#0e3038; border-color:#5ce9cb; }
+.wizard .wz-selected-chip, .wizard .btn-hero-primary:enabled { background:linear-gradient(120deg,#93c5ff,#65eddb); color:#061626; }
+.wizard .wz-nav { position:sticky; bottom:0; background:#060b16f7; border-top:1px solid #36445a; padding:14px; z-index:2; }
+.wizard .wz-panel h1:focus { outline:none; }
+.wizard .wz-team-grid p { grid-column:1/-1; }
+@media (max-width:640px) {
+  .wizard { padding:90px 14px 68px; }
+  .wizard .wz-progress-step:not(:last-child)::after { width:12px; margin-left:0; }
+  .wizard .wz-progress { margin-bottom:28px; }
+  .wizard .wz-league-card { display:grid; grid-template-columns:96px 1fr; padding:18px 12px; text-align:left; gap:2px; }
+  .wizard .wz-league-card .wz-league-emoji { grid-row:span 2; margin:0; font-size:2.2rem; }
+  .wizard .wz-nav { gap:5px; padding:8px; }
+}
+.wizard .wz-league-card .arena { height:45%; top:auto; color:#77e7ff; opacity:.54; }
+.wizard .wz-league-card > :not(.arena) { position:relative; }
+.wizard .wz-league-card span:last-child { color:#e2efff; }
+.wizard .wz-panel { animation:desk-in .25s ease-out; }
+.wizard .btn-hero-primary:disabled { opacity:1; color:#b4c0d3; }
+.wizard .wz-team-grid { grid-template-columns:repeat(auto-fit,minmax(118px,136px)); justify-content:center; }
+@media(max-width:640px) { .wizard .wz-league-card .arena { opacity:.34; } }
+.wizard .wz-player-chip img { width:28px; height:28px; border-radius:50%; object-fit:cover; background:var(--surface3); }
+.wizard .wz-chip-row + button { margin-top:12px; }

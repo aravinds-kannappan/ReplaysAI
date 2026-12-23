@@ -14,7 +14,7 @@ export default function FloatingAssistant() {
   const [draft, setDraft] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState<Message[]>([
-    { role: "assistant", text: "I coordinate ReplaysAI's specialist agents: stats, predictions, reels, fan recaps, news, picks, and roster strategy. Ask for a detailed answer and I will ground it in your selected teams, players, and current page." },
+    { role: "assistant", text: "Ask about your teams, or open Games to explore past scores and player charts." },
   ]);
 
   useEffect(() => {
@@ -51,14 +51,14 @@ export default function FloatingAssistant() {
       );
       setMessages((prev) => [...prev, { role: "assistant", text: res.data.reply }]);
     } catch {
-      setMessages((prev) => [...prev, { role: "assistant", text: "I could not reach the assistant service yet. Check the backend environment and Anthropic key." }]);
+      setMessages((prev) => [...prev, { role: "assistant", text: "The guide is unavailable right now. Scores and player charts work independently." }]);
     } finally {
       setLoading(false);
     }
   }
 
   // Keep the marketing landing page clean; the guide rides along everywhere else.
-  if (pathname === "/") return null;
+  if (["/", "/demo", "/onboarding"].includes(pathname)) return null;
 
   return (
     <div className={`floating-assistant ${open ? "open" : ""}`}>
@@ -76,12 +76,12 @@ export default function FloatingAssistant() {
             ))}
           </div>
           <form className="floating-form" onSubmit={submit}>
-            <input value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Ask for help..." />
+            <input aria-label="Message the guide" value={draft} onChange={(e) => setDraft(e.target.value)} placeholder="Ask for help..." />
             <button type="submit" disabled={loading}>{loading ? "..." : "Send"}</button>
           </form>
         </div>
       )}
-      <button className="floating-launcher" onClick={() => setOpen((value) => !value)}>
+      <button aria-label="Replays guide" aria-expanded={open} className="floating-launcher" onClick={() => setOpen((value) => !value)}>
         AI
       </button>
     </div>

@@ -25,6 +25,7 @@ def _serialize(user: AuthUser) -> dict:
         "display_name": profile.get("display_name") or user.display_name,
         "favorite_teams": [],       # owned client-side
         "followed_players": [],     # owned client-side
+        "scoring_available": profile.get("scoring_available", False) and not user.is_guest,
         "total_points": profile["total_points"],
         "login_streak": profile["login_streak"],
         "best_streak": profile["best_streak"],

@@ -1157,3 +1157,9 @@
   .kp-agent { grid-template-columns: 1fr; gap: 6px; }
   .kp-agent-tag { flex-direction: row; align-items: baseline; gap: 8px; border-left: none; padding-left: 0; }
 }
+
+.nl-share-unavailable {
+  margin: 0 28px 16px;
+  color: var(--text);
+  font-size: 0.875rem;
+}

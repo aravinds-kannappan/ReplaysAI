@@ -4,14 +4,14 @@ Prediction (pick'em) endpoints.
 Picks are stored per anonymous device in the Redis store (db/store.py) and
 scored for real: when a picked game finishes, the pick resolves on the next read
 and points flow to the leaderboard. When no REDIS_URL is configured the store
-degrades to no-op and picks simply do not persist.
+reports that persistence is unavailable so the client can offer device-only picks.
 """
 from typing import Optional
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 
-from api.espn_public import fetch_espn_game_by_id, fetch_espn_games
+from api.espn_public import fetch_espn_game_by_id, load_scoreboards
 from middleware.identity import AuthUser, get_current_user, get_optional_user
 from db import store
 
@@ -19,9 +19,9 @@ router = APIRouter(prefix="/api/predictions", tags=["predictions"])
 
 
 def _winner_team_id(game: dict) -> Optional[int]:
-    """The winning team id once a game is played. Both scores present means the
-    game is final (ESPN sometimes mislabels the status string, so the scoreline
-    is the source of truth). None while a game is unplayed or tied."""
+    """Only a confirmed, scored final can settle a pick."""
+    if game.get("status") != "final":
+        return None
     hs, as_ = game.get("home_score"), game.get("away_score")
     if hs is None or as_ is None or hs == as_:
         return None
@@ -62,11 +62,17 @@ def list_predictions(_status: Optional[str] = None, user: AuthUser = Depends(get
 
 
 @router.get("/upcoming")
-def upcoming_games(user: Optional[AuthUser] = Depends(get_optional_user)):
+def upcoming_games(
+    user: Optional[AuthUser] = Depends(get_optional_user),
+    sport: str | None = Query(None, pattern="^(NBA|NFL)$"),
+):
     picked = set(store.get_pick_map(user.id).keys()) if user else set()
     rows = []
-    for sport in ("NBA", "NFL"):
-        for game in fetch_espn_games(sport, limit=40, seasons=1):
+    for league in ([sport] if sport else ("NBA", "NFL")):
+        batch = load_scoreboards(league)
+        if batch.failed and not batch.games:
+            raise HTTPException(503, "ESPN schedule unavailable")
+        for game in batch.games:
             if game["status"] != "scheduled":
                 continue
             rows.append({
@@ -92,8 +98,19 @@ def create_prediction(body: PredictionBody, user: AuthUser = Depends(get_current
     resolved = fetch_espn_game_by_id(body.game_id)
     game = resolved[1] if resolved else None
     sport = resolved[0] if resolved else None
-    game_date = (game or {}).get("game_date")
-    pick = store.save_pick(user.id, body.game_id, body.predicted_winner_team_id, sport, game_date)
+    if not game:
+        raise HTTPException(503, "Could not verify the game")
+    if game.get("status") != "scheduled":
+        raise HTTPException(409, "Picks are closed")
+    if body.predicted_winner_team_id not in (game["home_team"]["id"], game["away_team"]["id"]):
+        raise HTTPException(422, "Team is not in this game")
+    game_date = game.get("game_date")
+    pick = None if user.is_guest else store.save_pick(
+        user.id, body.game_id, body.predicted_winner_team_id, sport, game_date)
+    if pick is None:
+        raise HTTPException(503, "pick_storage_unavailable")
+    if pick.get("resolved"):
+        raise HTTPException(409, "Pick already resolved")
     return {
         "id": body.game_id,
         "game_id": body.game_id,
@@ -102,5 +119,5 @@ def create_prediction(body: PredictionBody, user: AuthUser = Depends(get_current
         "is_correct": pick.get("is_correct"),
         "points_earned": pick.get("points_earned", 0),
         "game": game,
-        "storage": "store" if store.store_enabled() else "ephemeral",
+        "storage": "store",
     }

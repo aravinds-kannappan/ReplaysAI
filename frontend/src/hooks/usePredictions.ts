@@ -1,3 +1,5 @@
+import type { Game } from "../types";
+import { readPicks, saveOnDevice, type PickRow } from "../lib/picks";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useAuth } from "../lib/auth";
 import axios from "axios";
@@ -33,7 +35,8 @@ export function usePredictions(status?: string) {
   return useQuery({
     queryKey: ["predictions", status],
     queryFn: async () => {
-      const predictions = await authFetch(getToken, "/api/predictions") as Record<string, unknown>[];
+      const saved = await authFetch(getToken, "/api/predictions") as PickRow[];
+      const predictions = readPicks(window.localStorage, saved);
       if (status === "resolved") return predictions.filter((prediction) => prediction.resolved_at);
       if (status === "pending") return predictions.filter((prediction) => !prediction.resolved_at);
       return predictions;
@@ -41,12 +44,12 @@ export function usePredictions(status?: string) {
   });
 }
 
-export function useUpcomingGames() {
+export function useUpcomingGames(sport: string) {
   const { getToken } = useAuth();
-  return useQuery({
-    queryKey: ["predictions-upcoming"],
+  return useQuery<Game[]>({
+    queryKey: ["predictions-upcoming", sport],
     // The server marks already_predicted from the fan's stored picks.
-    queryFn: () => authFetch(getToken, "/api/predictions/upcoming"),
+    queryFn: () => authFetch(getToken, "/api/predictions/upcoming", { params: { sport } }),
     refetchInterval: 60_000,
   });
 }
@@ -55,8 +58,16 @@ export function useCreatePrediction() {
   const { getToken } = useAuth();
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (data: { game_id: number; predicted_winner_team_id: number; predicted_score_diff?: number }) =>
-      authFetch(getToken, "/api/predictions", { method: "post", data }),
+    mutationFn: async (data: PickRow & { predicted_score_diff?: number }): Promise<PickRow> => {
+      try {
+        return await authFetch(getToken, "/api/predictions", { method: "post", data });
+      } catch (error) {
+        if (axios.isAxiosError(error) && error.response?.data?.detail === "pick_storage_unavailable") {
+          return saveOnDevice(window.localStorage, data);
+        }
+        throw error;
+      }
+    },
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["predictions"] });
       qc.invalidateQueries({ queryKey: ["predictions-upcoming"] });
@@ -66,13 +77,14 @@ export function useCreatePrediction() {
   });
 }
 
-export function useFeed() {
+export function useFeed(sport: string, enabled: boolean, scope: string) {
   const { getToken } = useAuth();
   const favoriteTeams = getLocalFavoriteTeams();
-  const favoriteKeys = favoriteTeams.map((team) => `${team.sport}:${team.abbreviation}`).join(",");
+  const favoriteKeys = scope === "league" ? "" : scope !== "following" ? `${sport}:${scope}` : favoriteTeams.filter((t) => t.sport === sport).map((team) => `${team.sport}:${team.abbreviation}`).join(",");
   return useQuery({
-    queryKey: ["feed", favoriteKeys],
-    queryFn: () => authFetch(getToken, "/api/feed", { params: { limit: 80, ...(favoriteKeys ? { favorite_teams: favoriteKeys } : {}) } }),
+    queryKey: ["feed", sport, favoriteKeys],
+    enabled,
+    queryFn: () => authFetch(getToken, "/api/feed", { params: { sport, limit: 80, ...(favoriteKeys ? { favorite_teams: favoriteKeys } : {}) } }),
     refetchInterval: 30_000,
   });
 }
@@ -116,13 +128,12 @@ export function useNews(sport: string, keywords: string[]) {
   const kw = keywords.join(",");
   return useQuery<NewsArticle[]>({
     queryKey: ["news", sport, kw],
-    queryFn: () => axios.get(apiPath("/api/news"), { params: { sport, keywords: kw } }).then((r) => r.data),
-    enabled: keywords.length > 0,
+    queryFn: () => axios.get(apiPath("/api/news"), { params: { sport, keywords: kw, league_feed: !kw } }).then((r) => r.data),
     staleTime: 300_000,
   });
 }
 
-export type Standing = { team_id: number; name: string; abbreviation: string; wins: number; losses: number; win_pct: number };
+export type Standing = { team_id: number; name: string; abbreviation: string; wins: number; losses: number; ties: number | null; season: string | null; win_pct: number | null };
 
 export function useRankings(sport: string) {
   return useQuery<Record<string, Standing[]>>({
@@ -132,7 +143,7 @@ export function useRankings(sport: string) {
   });
 }
 
-export type PlayerStat = { id: number; name: string; team?: string | null; line: { label: string; value: number }[] };
+export type PlayerStat = { id: number; season?: string; name: string; team?: string | null; line: { label: string; value: number }[] };
 
 export function usePlayerStats(sport: string, ids: number[]) {
   const key = ids.slice().sort().join(",");
